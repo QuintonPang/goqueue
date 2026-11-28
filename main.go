@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"sync"
 	"syscall"
 
 	"goqueue/api"
@@ -34,13 +33,19 @@ func main() {
 
 	handler := api.NewHandler(jobStore) // Inject PostgreSQL into the HTTP layer.
 
-	var wg sync.WaitGroup
-	wg.Add(3)
-
-	// Start workers before recovery so they can drain the queue even if many jobs are restored.
-	go worker.Start(1, &wg, jobStore)
-	go worker.Start(2, &wg, jobStore)
-	go worker.Start(3, &wg, jobStore)
+	// Start both the workers and the collector before recovery.
+	results := worker.StartPool(queue.JobQueue, jobStore, 3)
+	resultsDone := make(chan struct{})
+	go func() {
+		defer close(resultsDone)
+		for result := range results {
+			if result.Err != nil {
+				log.Printf("Worker %d job %d status=%q error=%v", result.WorkerID, result.JobID, result.Status, result.Err)
+				continue
+			}
+			log.Printf("Worker %d job %d %s", result.WorkerID, result.JobID, result.Status)
+		}
+	}()
 
 	recovered, err := worker.RecoverUnfinished(ctx, jobStore, queue.JobQueue)
 	if err != nil {
@@ -81,7 +86,7 @@ func main() {
 	close(queue.JobQueue)
 
 	fmt.Println("Waiting for workers to finish...")
-	wg.Wait()
+	<-resultsDone
 
 	if listenErr != nil {
 		log.Fatal(listenErr)
